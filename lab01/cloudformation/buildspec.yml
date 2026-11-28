@@ -1,0 +1,41 @@
+version: 0.2
+
+# The CodeCommit repository mirrors nt548-labs, so the build starts at the
+# repository root and every phase moves into the CloudFormation folder first.
+env:
+  variables:
+    CFN_DIR: lab01/cloudformation
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.12
+    commands:
+      # taskcat 0.9.58 still imports pkg_resources, which setuptools 81+ no longer ships.
+      - python -m pip install --no-cache-dir "setuptools<81" cfn-lint==1.60.0 taskcat==0.9.58
+      - cfn-lint --version
+      - taskcat --version
+  pre_build:
+    commands:
+      - cd "$CODEBUILD_SRC_DIR/$CFN_DIR"
+      - python prepare_build.py
+      # Lint the source templates; W3002 only says nested TemplateURLs are local paths that must be packaged.
+      - cfn-lint root.yaml modules/network.yaml modules/security.yaml modules/compute.yaml -i W3002
+  build:
+    commands:
+      - cd "$CODEBUILD_SRC_DIR/$CFN_DIR"
+      - aws cloudformation package --template-file root.yaml --s3-bucket "$TEMPLATE_BUCKET" --s3-prefix lab02/templates --region us-east-1 --output-template-file packaged.yaml
+      - cfn-lint packaged.yaml
+      # TaskCat creates a real test stack from packaged.yaml, checks it reaches CREATE_COMPLETE, then deletes it.
+      - taskcat test run --minimal-output
+  post_build:
+    commands:
+      - cd "$CODEBUILD_SRC_DIR/$CFN_DIR"
+      - ls -la taskcat_outputs || true
+
+artifacts:
+  base-directory: lab01/cloudformation
+  files:
+    - packaged.yaml
+    - template-configuration.json
+    - taskcat_outputs/**/*

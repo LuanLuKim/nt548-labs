@@ -21,3 +21,8 @@
 *latest-run.txt
 lab01/Huong-dan-*.md
 lab01/Ke-hoach-*.md
+
+# CodeBuild/TaskCat generated files
+lab01/cloudformation/.taskcat.yml
+lab01/cloudformation/template-configuration.json
+**/taskcat_outputs/

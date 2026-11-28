@@ -1,0 +1,117 @@
+pipeline {
+    agent any
+
+    options {
+        skipDefaultCheckout()
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    triggers {
+        pollSCM('H/5 * * * *')
+    }
+
+    environment {
+        APP_DIR = 'lab02/microservices'
+        MINIKUBE_PROFILE = 'nt548'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.IMAGE_TAG = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                }
+            }
+        }
+
+        stage('Test') {
+            steps {
+                dir(env.APP_DIR) {
+                    sh '''
+                        node --version
+                        node --test --experimental-test-coverage \
+                          --test-reporter=spec --test-reporter=lcov \
+                          --test-reporter-destination=stdout \
+                          --test-reporter-destination=lcov.info
+                    '''
+                    archiveArtifacts artifacts: 'lcov.info'
+                }
+            }
+        }
+
+        stage('SonarQube Analysis and Quality Gate') {
+            steps {
+                script {
+                    def scannerHome = tool 'SonarScanner'
+                    withEnv(["SCANNER_HOME=${scannerHome}"]) {
+                        withSonarQubeEnv('SonarQube') {
+                            dir(env.APP_DIR) {
+                                sh '''
+                                    "$SCANNER_HOME/bin/sonar-scanner" \
+                                      -Dsonar.qualitygate.wait=true \
+                                      -Dsonar.qualitygate.timeout=300
+                                '''
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                dir(env.APP_DIR) {
+                    sh '''
+                        for service in catalog orders; do
+                            docker build --build-arg SERVICE="$service" \
+                              --tag "nt548-$service:$IMAGE_TAG" .
+                        done
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to Kubernetes') {
+            steps {
+                dir(env.APP_DIR) {
+                    sh '''
+                        minikube -p "$MINIKUBE_PROFILE" status
+                        for service in catalog orders; do
+                            minikube -p "$MINIKUBE_PROFILE" image load "nt548-$service:$IMAGE_TAG"
+                        done
+                        rendered=$(mktemp)
+                        trap 'rm -f "$rendered"' EXIT
+                        sed "s/IMAGE_TAG/$IMAGE_TAG/g" k8s/services.yaml > "$rendered"
+                        minikube -p "$MINIKUBE_PROFILE" kubectl -- apply -f "$rendered"
+                        for service in catalog orders; do
+                            minikube -p "$MINIKUBE_PROFILE" kubectl -- -n nt548-demo \
+                              rollout status "deployment/$service" --timeout=120s
+                        done
+                    '''
+                }
+            }
+        }
+
+        stage('Smoke Test') {
+            steps {
+                sh '''
+                    minikube -p "$MINIKUBE_PROFILE" kubectl -- -n nt548-demo \
+                      exec deployment/orders -- node -e '
+                        (async () => {
+                          const response = await fetch("http://orders:3000/orders/demo", {
+                            signal: AbortSignal.timeout(5000)
+                          });
+                          const result = await response.json();
+                          if (response.status !== 200 || result.orderId !== "demo" || !result.product?.id) {
+                            throw new Error(`Unexpected response (${response.status}): ${JSON.stringify(result)}`);
+                          }
+                          console.log(JSON.stringify(result));
+                        })().catch((err) => { console.error(err); process.exitCode = 1; });
+                      '
+                '''
+            }
+        }
+    }
+}
