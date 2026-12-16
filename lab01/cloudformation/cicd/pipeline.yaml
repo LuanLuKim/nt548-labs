@@ -1,0 +1,173 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  NT548 Lab 2, question 2 - CodeCommit source, CodeBuild (cfn-lint + TaskCat)
+  and CloudFormation deploy orchestrated by CodePipeline.
+
+Parameters:
+  RepositoryName:
+    Type: String
+    Default: nt548-cfn-lab02
+    AllowedPattern: '[\w.-]{1,100}'
+    Description: CodeCommit repository that holds a copy of the nt548-labs source.
+  BranchName:
+    Type: String
+    Default: main
+    Description: Branch that starts the pipeline.
+  DeployStackName:
+    Type: String
+    Default: nt548-cfn-lab02
+    Description: Stack created by the Deploy stage from packaged.yaml.
+  SshCidr:
+    Type: String
+    AllowedPattern: '(\d{1,3}\.){3}\d{1,3}/32'
+    Description: Administrator public IPv4 in /32 form, allowed to SSH to the public EC2.
+  AmiId:
+    Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>'
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Amazon Linux 2023 AMI resolved from the public SSM parameter.
+  KeyName:
+    Type: 'AWS::EC2::KeyPair::KeyName'
+    Default: vockey
+    Description: Existing EC2 key pair (vockey in AWS Academy Learner Lab).
+  ServiceRoleArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Role used by CodeBuild, CodePipeline, CloudFormation and EventBridge.
+      Leave empty to use the Learner Lab role arn:aws:iam::<account>:role/LabRole.
+
+Conditions:
+  UseLabRole: !Equals [!Ref ServiceRoleArn, '']
+
+Resources:
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      # TaskCat uploads with an explicit "private" ACL, which needs ACLs enabled.
+      # Bucket owner still owns every object and public access stays blocked.
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerPreferred}]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      VersioningConfiguration: {Status: Enabled}
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-artifacts
+            Status: Enabled
+            ExpirationInDays: 14
+            NoncurrentVersionExpiration: {NoncurrentDays: 7}
+
+  Repository:
+    Type: AWS::CodeCommit::Repository
+    Properties:
+      RepositoryName: !Ref RepositoryName
+      RepositoryDescription: NT548 Lab 2 - CloudFormation source for CodePipeline
+
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${AWS::StackName}-validate'
+      Description: cfn-lint, CloudFormation package and TaskCat test for the lab templates
+      ServiceRole: !If [UseLabRole, !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole', !Ref ServiceRoleArn]
+      TimeoutInMinutes: 60
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: lab01/cloudformation/buildspec.yml
+      Artifacts: {Type: CODEPIPELINE}
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        EnvironmentVariables:
+          - {Name: TEMPLATE_BUCKET, Value: !Ref ArtifactBucket}
+          - {Name: SSH_CIDR, Value: !Ref SshCidr}
+          - {Name: AMI_ID, Value: !Ref AmiId}
+          - {Name: KEY_NAME, Value: !Ref KeyName}
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Sub '/aws/codebuild/${AWS::StackName}-validate'
+
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub '${AWS::StackName}-pipeline'
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      RoleArn: !If [UseLabRole, !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole', !Ref ServiceRoleArn]
+      ArtifactStore:
+        Type: S3
+        Location: !Ref ArtifactBucket
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: CodeCommit
+              ActionTypeId: {Category: Source, Owner: AWS, Provider: CodeCommit, Version: '1'}
+              Configuration:
+                RepositoryName: !GetAtt Repository.Name
+                BranchName: !Ref BranchName
+                PollForSourceChanges: false
+                OutputArtifactFormat: CODE_ZIP
+              OutputArtifacts: [{Name: SourceOutput}]
+        - Name: Build
+          Actions:
+            - Name: LintPackageTaskCat
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref BuildProject
+              InputArtifacts: [{Name: SourceOutput}]
+              OutputArtifacts: [{Name: BuildOutput}]
+        - Name: Deploy
+          Actions:
+            - Name: CreateOrUpdateStack
+              ActionTypeId: {Category: Deploy, Owner: AWS, Provider: CloudFormation, Version: '1'}
+              Configuration:
+                ActionMode: CREATE_UPDATE
+                StackName: !Ref DeployStackName
+                TemplatePath: BuildOutput::packaged.yaml
+                TemplateConfiguration: BuildOutput::template-configuration.json
+                Capabilities: CAPABILITY_IAM,CAPABILITY_AUTO_EXPAND
+                RoleArn: !If [UseLabRole, !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole', !Ref ServiceRoleArn]
+              InputArtifacts: [{Name: BuildOutput}]
+
+  SourceChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Start the pipeline when the tracked CodeCommit branch changes
+      EventPattern:
+        source: [aws.codecommit]
+        detail-type: [CodeCommit Repository State Change]
+        resources: [!GetAtt Repository.Arn]
+        detail:
+          event: [referenceCreated, referenceUpdated]
+          referenceType: [branch]
+          referenceName: [!Ref BranchName]
+      Targets:
+        - Id: codepipeline
+          Arn: !Sub 'arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}'
+          RoleArn: !If [UseLabRole, !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole', !Ref ServiceRoleArn]
+
+Outputs:
+  RepositoryCloneUrlHttp:
+    Description: HTTPS clone URL (use with the AWS CLI credential helper, e.g. from CloudShell)
+    Value: !GetAtt Repository.CloneUrlHttp
+  RepositoryCloneUrlGrc:
+    Description: git-remote-codecommit URL
+    Value: !Sub 'codecommit::${AWS::Region}://${RepositoryName}'
+  PipelineName:
+    Value: !Ref Pipeline
+  PipelineConsoleUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/codesuite/codepipeline/pipelines/${Pipeline}/view?region=${AWS::Region}'
+  BuildProjectName:
+    Value: !Ref BuildProject
+  ArtifactBucketName:
+    Description: Holds pipeline artifacts, packaged nested templates and TaskCat uploads. Empty it before deleting this stack.
+    Value: !Ref ArtifactBucket
+  DeployStackName:
+    Value: !Ref DeployStackName
