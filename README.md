@@ -34,3 +34,7 @@ Hướng dẫn triển khai bằng CloudShell, kiểm tra kết quả, danh sác
 ## Jenkins + Docker + Kubernetes (bài thực hành 02, câu 3)
 
 Jenkins kiểm thử hai microservice, kiểm tra SonarQube Quality Gate, build Docker image, triển khai lên Minikube và gọi API để xác minh. Xem [hướng dẫn cài đặt, chạy và lấy minh chứng trên Ubuntu WSL2](lab02/microservices/README.md).
+
+## Prometheus + Grafana + Alertmanager (bài thực hành 03)
+
+Triển khai ba microservice trên kind với Cilium, giám sát tài nguyên Kubernetes và metrics HTTP, truy cập HTTPS và gửi cảnh báo qua Slack/Gmail. Xem [LAB03-MONITORING.md](LAB03-MONITORING.md) để đối chiếu cấu hình và minh chứng theo từng câu, hoặc [hướng dẫn triển khai chi tiết](lab03/README.md).
