@@ -5,6 +5,7 @@
 ## Các bài lab
 
 - [Lab 01 — Infrastructure as Code (IaC)](lab01/README.md) — Triển khai hạ tầng mạng trên AWS bằng Terraform và AWS CloudFormation.
+- [Lab 03 — Microservices và giám sát trên Kubernetes](lab03/README.md) — Triển khai frontend, catalog và orders, theo dõi bằng Prometheus, Grafana và Alertmanager.
 
 ## GitHub Actions cho Terraform (bài thực hành 02, câu 1)
 
